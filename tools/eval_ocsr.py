@@ -49,12 +49,20 @@ import sys
 
 from rdkit import Chem, RDLogger
 from rdkit import rdBase
+from rdkit.Chem import rdMolDescriptors
 from rdkit.Chem.MolStandardize import rdMolStandardize
 
 RDLogger.DisableLog("rdApp.*")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import abbreviate as _abbrev_mod  # noqa: E402
+import atrop_conformer as _atrop_mod  # noqa: E402
+import charge_depict as _charge_mod  # noqa: E402
+
 TAGS = ["has_bridged_ring", "has_spiro", "has_macrocycle", "has_cage",
-        "is_stereo_dense", "is_large", "is_organometallic", "has_e_z"]
+        "is_stereo_dense", "is_large", "is_organometallic", "has_e_z",
+        "has_abbreviation", "has_atropisomerism", "has_conformational_ring",
+        "has_ylide_or_zwitterion"]
 
 # Full-manifest headline: one rate per organic compound, then a weighted mean.
 # Compact structures stay in the mean at a lower weight so they do not dominate.
@@ -105,16 +113,116 @@ def load_rows(path):
 def canon(smi, iso=True):
     """Canonical SMILES, or None when the input is empty / unparseable.
 
+    Automatically expands CXSMILES superatom aliases (v3) before canonicalising.
     Note: RDKit happily parses the empty string into a molecule with zero atoms,
     which would otherwise be counted as a *valid* prediction when a model
     answers with prose instead of a structure.
     """
     if not (smi or "").strip():
         return None
-    m = Chem.MolFromSmiles(smi)
+    expanded = _abbrev_mod.expand_prediction_smiles(smi)
+    m = Chem.MolFromSmiles(expanded)
     if m is None or m.GetNumAtoms() == 0:
         return None
     return Chem.MolToSmiles(m, isomericSmiles=iso)
+
+
+def _anomer_tolerant_exact(pred_smi: str, truth_smi: str) -> bool:
+    """For verified epimeric_anomer compounds (Decision 3A: 1 wavy anomeric bond),
+    allow exact match if connectivity + every non-anomeric stereocenter matches."""
+    mp = Chem.MolFromSmiles(_abbrev_mod.expand_prediction_smiles(pred_smi) or "")
+    mt = Chem.MolFromSmiles(truth_smi or "")
+    if mp is None or mt is None:
+        return False
+    if Chem.MolToSmiles(mp, isomericSmiles=False) != Chem.MolToSmiles(mt, isomericSmiles=False):
+        return False
+    match = mp.GetSubstructMatch(mt)
+    if len(match) != mt.GetNumAtoms():
+        return False
+    ct = dict(Chem.FindMolChiralCenters(mt, includeUnassigned=False, useLegacyImplementation=False))
+    cp = dict(Chem.FindMolChiralCenters(mp, includeUnassigned=False, useLegacyImplementation=False))
+    if not all(cp.get(match[idx]) == tag for idx, tag in ct.items()):
+        return False
+    # Also enforce E/Z double bonds
+    _, ez_p = stereo_variants(pred_smi)
+    _, ez_t = stereo_variants(truth_smi)
+    return bool(ez_p and ez_t and ez_p == ez_t)
+
+
+def _has_formal_charges(smi: str) -> bool:
+    m = Chem.MolFromSmiles(smi or "")
+    return bool(m is not None and any(a.GetFormalCharge() != 0 for a in m.GetAtoms()))
+
+
+def compute_paired_deltas(organic_rows, n_boot: int = 2000, seed: int = 42):
+    """
+    Compute paired compound-level semantic sensitivity deltas with 95% bootstrap CIs:
+      - delta_abbrev  : Exact(v0_orig) - Exact(v1_semantic[abbreviated])
+      - delta_chair   : Exact(v0_orig) - Exact(v1_semantic[chair_3d])
+      - delta_atrop   : Exact(v0_orig) - Exact(v1_semantic[atrop_wedged])
+      - delta_ylide   : Exact(v0_orig) - Exact(v1_semantic[ylide_charged])
+      - delta_degrade : Exact(v0_orig) - Exact(v4_doc_degrade)
+    """
+    import random
+
+    by_comp = collections.defaultdict(dict)
+    for r in organic_rows:
+        if r.get("template") == "acs1996":
+            by_comp[r["compound_id"]][r.get("variant")] = r
+
+    rng = random.Random(seed)
+
+    def _boot_delta(pairs):
+        if not pairs:
+            return None
+        n = len(pairs)
+        diffs = [a - b for a, b in pairs]
+        mean_a = sum(a for a, _ in pairs) / n
+        mean_b = sum(b for _, b in pairs) / n
+        mean_d = sum(diffs) / n
+        if n < 2:
+            return {"n": n, "base_exact": round(mean_a, 4), "target_exact": round(mean_b, 4),
+                    "delta": round(mean_d, 4), "ci_low": round(mean_d, 4), "ci_high": round(mean_d, 4)}
+        boots = sorted(
+            sum(diffs[rng.randrange(n)] for _ in range(n)) / n for _ in range(n_boot)
+        )
+        return {
+            "n": n,
+            "base_exact": round(mean_a, 4),
+            "target_exact": round(mean_b, 4),
+            "delta": round(mean_d, 4),
+            "ci_low": round(boots[int(0.025 * n_boot)], 4),
+            "ci_high": round(boots[int(0.975 * n_boot)], 4),
+        }
+
+    buckets = {
+        "delta_abbrev": [],
+        "delta_chair": [],
+        "delta_atrop": [],
+        "delta_ylide": [],
+        "delta_degrade": [],
+    }
+    mode_map = {
+        "abbreviated": "delta_abbrev",
+        "chair_3d": "delta_chair",
+        "atrop_wedged": "delta_atrop",
+        "ylide_charged": "delta_ylide",
+    }
+    for _cid, vmap in by_comp.items():
+        v0 = vmap.get("v0_orig")
+        if v0 is None:
+            continue
+        e0 = 1.0 if v0.get("exact") else 0.0
+        v1 = vmap.get("v1_semantic")
+        if v1 is not None:
+            bname = mode_map.get(v1.get("depiction_mode", ""))
+            if bname:
+                buckets[bname].append((e0, 1.0 if v1.get("exact") else 0.0))
+        v4 = vmap.get("v4_doc_degrade")
+        if v4 is not None:
+            buckets["delta_degrade"].append((e0, 1.0 if v4.get("exact") else 0.0))
+
+    return {k: v for k, v in ((k, _boot_delta(ps)) for k, ps in buckets.items()) if v is not None}
 
 
 def is_compact(row):
@@ -189,12 +297,12 @@ def inchikey(smi):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--manifest", default=os.path.join(ROOT, "benchmark",
+    ap.add_argument("--manifest", default=os.path.join(ROOT, "benchmark_v2",
                                                        "manifest_all.jsonl"))
     ap.add_argument("--predictions", required=True)
     ap.add_argument("--template", default="",
-                    help="score only this drawing template; acs1996 across all pose "
-                         "variants is the v2.0 organic headline")
+                    help="score only this drawing template (acs1996 is the "
+                         "cheap headline; empty means the full template grid)")
     ap.add_argument("--out", default=os.path.join(ROOT, "data", "eval_results"))
     args = ap.parse_args()
 
@@ -214,8 +322,11 @@ def main():
         "predictions": args.predictions,
     }
     with open(os.path.join(args.out, "summary.json"), "w", encoding="utf-8") as fh:
+        organic_scored = [r for r in scored if r.get("subset") == "organic"]
+        paired_deltas = compute_paired_deltas(organic_scored)
         json.dump({"n_predictions": len(unmasked), "n_scored": len(scored),
                    "unmatched": len(unmasked) - len(scored), "env": env,
+                   "paired_semantic_deltas": paired_deltas,
                    "breakdown": summary},
                   fh, indent=2)
     with open(os.path.join(args.out, "per_image.jsonl"), "w", encoding="utf-8") as fh:
@@ -229,11 +340,12 @@ def main():
 
 def load_manifest_index(path):
     gt = {}
-    for r in open(path, "r", encoding="utf-8"):
-        if r.strip():
-            row = json.loads(r)
-            gt[row["image_id"]] = row
-            gt[row["image_path"]] = row
+    with open(path, "r", encoding="utf-8") as fh:
+        for r in fh:
+            if r.strip():
+                row = json.loads(r)
+                gt[row["image_id"]] = row
+                gt[row["image_path"]] = row
     return gt
 
 
@@ -281,15 +393,34 @@ def score_predictions(manifest_path, predictions_path, template=""):
         heavy = int(ref.get("n_heavy_atoms") or 0)
         n_stereo = int(ref.get("n_stereo_assigned") or 0)
         has_ez = bool(ref.get("has_e_z"))
+        expanded_pred = _abbrev_mod.expand_prediction_smiles(pred)
         c_pred, c_true = canon(pred), canon(truth)
-        ik_p, ik_t = inchikey(pred), inchikey(truth)
+        ik_p, ik_t = inchikey(expanded_pred), inchikey(truth)
         if heavy > TAUTOMER_MAX_HEAVY:
             tautomer = None
+        elif c_pred is None or c_true is None:
+            tautomer = False
+        elif c_pred == c_true:
+            tautomer = True
         else:
-            tk_p, tk_t = tautomer_key(pred), tautomer_key(truth)
-            tautomer = bool(tk_p and tk_t and tk_p == tk_t)
-        tet_p, ez_p = stereo_variants(pred)
+            mp_f = Chem.MolFromSmiles(expanded_pred)
+            mt_f = Chem.MolFromSmiles(truth)
+            if (mp_f is None or mt_f is None or
+                    rdMolDescriptors.CalcMolFormula(mp_f) != rdMolDescriptors.CalcMolFormula(mt_f)):
+                tautomer = False
+            else:
+                tk_p, tk_t = tautomer_key(expanded_pred), tautomer_key(truth)
+                tautomer = bool(tk_p and tk_t and tk_p == tk_t)
+        tet_p, ez_p = stereo_variants(expanded_pred)
         tet_t, ez_t = stereo_variants(truth)
+        res_p = _charge_mod.normalize_dipolar_resonance(expanded_pred)
+        res_t = _charge_mod.normalize_dipolar_resonance(truth)
+        res_match = bool(res_p and res_t and res_p == res_t)
+        has_chg = _has_formal_charges(truth) or bool(ref.get("has_ylide_or_zwitterion"))
+        exact_hit = bool(c_pred and c_true and c_pred == c_true)
+        if not exact_hit and ref.get("epimeric_anomer") and c_pred is not None:
+            exact_hit = _anomer_tolerant_exact(pred, truth)
+        atrop_hit = _atrop_mod.atrop_stereo_matches(ref.get("cxsmiles", ""), pred)
         gt_parts = _coord_parts().get(ref["compound_id"])
         pred_parts = None
         if gt_parts and ref.get("subset") == "coordination":
@@ -300,12 +431,17 @@ def score_predictions(manifest_path, predictions_path, template=""):
             "image_path": ref["image_path"],
             "compound_id": ref["compound_id"],
             "subset": ref["subset"],
+            "track": ref.get("track", ""),
             "template": ref["template"],
             "variant": ref["variant"],
+            "depiction_mode": ref.get("depiction_mode", "expanded"),
             "n_heavy_atoms": ref.get("n_heavy_atoms"),
             "n_stereo_assigned": ref.get("n_stereo_assigned"),
             "valid": c_pred is not None,
-            "exact": bool(c_pred and c_true and c_pred == c_true),
+            "exact": exact_hit,
+            "resonance_match": res_match,
+            "charge_match": (exact_hit if has_chg else None),
+            "atrop_match": atrop_hit,
             "tautomer": tautomer,
             "connectivity": bool(canon(pred, False) and canon(truth, False)
                                  and canon(pred, False) == canon(truth, False)),
@@ -335,10 +471,10 @@ def score_predictions(manifest_path, predictions_path, template=""):
                        lambda r: 1.0),
         image_block("ALL", scored),
     ]
-    for field in ("template", "variant"):
-        for val in sorted({r[field] for r in organic}):
+    for field in ("template", "variant", "depiction_mode", "track"):
+        for val in sorted({r[field] for r in organic if r.get(field)}):
             summary.append(compound_block(
-                f"{field}={val}", [r for r in organic if r[field] == val],
+                f"{field}={val}", [r for r in organic if r.get(field) == val],
                 organic_weight))
     for tag in TAGS:
         sub = [r for r in organic if r.get(tag)]
@@ -352,8 +488,9 @@ def score_predictions(manifest_path, predictions_path, template=""):
     return results, summary, preds
 
 
-SCORE_FIELDS = ("valid", "exact", "tautomer", "connectivity", "chiral_match",
-                 "e_z_match", "inchikey_skel", "inchikey_full", "parts")
+SCORE_FIELDS = ("valid", "exact", "resonance_match", "charge_match", "atrop_match",
+                "tautomer", "connectivity", "chiral_match", "e_z_match",
+                "inchikey_skel", "inchikey_full", "parts")
 
 
 def compound_block(name, rows, weight_fn):

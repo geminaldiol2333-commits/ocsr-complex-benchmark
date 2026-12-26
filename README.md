@@ -4,7 +4,7 @@
 
 **OCSR-complex** is a held-out evaluation benchmark designed to stress-test Optical Chemical Structure Recognition (OCSR / image-to-structure) systems far beyond the drug-like patent regime. Whereas contemporary OCSR models routinely report >90% exact-match accuracy on standard patent corpora (e.g., USPTO, Clef, UOB), their performance degrades sharply on stereochemically dense, topologically entangled, and multi-centre coordinated depictions that are ubiquitous in natural products, total synthesis, and organometallic literature.
 
-To prevent training-set contamination and benchmark overfitting, **the evaluation image grid, sampling manifests, compound registry, and ground-truth annotations remain strictly private**. This public repository provides the benchmark methodology, the 11-model v2.0 evaluation leaderboard and diagnostic analysis (alongside longitudinal comparisons against v1.1), an illustrative sample gallery (`samples/`), and the complete inference and scoring harness (`tools/`).
+To prevent training-set contamination and benchmark overfitting, **the evaluation image grid, sampling manifests, compound registry, and ground-truth annotations remain strictly private**. This public repository provides the benchmark methodology, the **v3.0 (1,093 organic compounds / 5,465 `acs1996` images)** and v2.0/v1.1 11-model evaluation leaderboards plus the official 4-engine hierarchical consensus baseline, diagnostic analyses, an illustrative sample gallery (`samples/`), and the complete inference and scoring harness (`tools/`).
 
 ![Sample gallery](samples/gallery.png)
 
@@ -12,7 +12,82 @@ To prevent training-set contamination and benchmark overfitting, **the evaluatio
 
 ---
 
-## 1. Benchmark Design & v2.0 Evaluation Protocol
+## 0. OCSR-complex v3.0 Release (2026-12): Decontaminated 8-Track Paired Semantic Benchmark
+
+**OCSR-complex v3.0** upgrades the organic benchmark from 726 to **1,093 decontaminated, stereochemically complete organic compounds** (**5,465** core `acs1996` evaluation images + a **120-compound × 6-template** multi-journal style control slice = **6,185** ChemDraw-rendered images, 100.0% ChemDraw SMILES round-trip verified, `0` strict QA errors).
+
+### 0.1 What Changed from v2.0 to v3.0
+* **Four-Layer Decontamination & Temporal Hold-Out**: Every v2.0 compound was audited against a 202-skeleton public/textbook blocklist, PubChem synonym count (`< 35`), and PubChem patent count (`<= 40`), retiring 420 famous, patent-heavy, or stereo-incomplete records. Fresh scaffolds were sourced from **ChEMBL 37 (2022–2026 *J. Nat. Prod.* & medicinal chemistry articles — 48.4% of the corpus is post-2022 temporally held out)** plus targeted PubChem SMARTS channels, yielding **1,093 unique `InChIKey[:14]` skeletons** (**951 distinct Murcko scaffolds**, ECFP4 MaxMin `< 0.80`).
+* **Strict Stereochemical Completeness**: `0` unauthorized unassigned stereocentres (down from 181 in v2.0) and `0` unspecified non-small-ring E/Z alkenes (down from 34 in v2.0).
+* **Eight Balanced Complexity Tracks**: `T1_bridged_cage` (180), `T2_spiro_polyether` (160), `T3_macrocycle_peptidomimetic` (170), `T4_stereo_dense_np` (170), `T5_protecting_superatom` (160), `T6_atropisomer_axial` (73), `T7_conformer_3d_ring` (100), and `T8_ylide_zwitterion` (80).
+* **Counterfactual 5-Variant Paired Semantic Protocol (`acs1996`)**: Each compound is rendered in five matched variants—`v0_orig` (expanded flat depiction), `v1_semantic` (chemically equivalent semantic redraw: 226 protecting-group **superatom abbreviations**, 99 exact 2D→3D-verified **3D chair/boat conformers**, 69 IUPAC **bold-wedged atropisomers**, 87 **explicit charge-separated ylides/dipoles**, and 612 CPK-themed structures), `v2_rz`, `v3_tilt`, and `v4_doc_degrade` (realistic dual-column PDF/scan degradation with compound labels)—enabling exact compound-paired counterfactual drop metrics (`delta_abbrev`, `delta_chair`, `delta_atrop`, `delta_ylide`, `delta_degrade`) with bootstrap 95% CIs.
+* **Official 3-Stage Hierarchical E/Z-Aware Consensus (`tools/predict_consensus.py`)**: A zero-training open ensemble (`DECIMER + MolNexTR + MolScribe + COMO`) that votes hierarchically on connectivity → tetrahedral chirality → E/Z geometry (excluding E/Z-blind `COMO` from Stage 3).
+
+### 0.2 v3.0 Overall Leaderboard (`acs1996`, 1,093 Compounds / 5,465 Images)
+Headline metric: compound-weighted Exact Match (`organic_weighted_acs1996`) with 2,000-replicate compound-level bootstrap 95% CI. Pose SD is the standard deviation of compound-level Exact Match across the 5 variants (`v0_orig`, `v1_semantic`, `v2_rz`, `v3_tilt`, `v4_doc_degrade`).
+
+| Rank | Model | Architecture | Valid | **v3.0 Exact (95% CI)** | **Conn (95% CI)** | Chiral | E/Z | Resonance | Charge | Tautomer | Pose SD |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | **DECIMER 2.7.1** | ConvNeXt + Transformer | 98.1% | **68.1%** (±2.4) | **81.1%** (±1.7) | 64.9% | **76.8%** | **68.4%** | **76.8%** | **70.9%** | 10.5% |
+| 2 | **MolNexTR** | ConvNeXt + Graph/SMILES | 87.6% | 61.4% (±2.4) | 71.2% (±2.2) | 60.8% | 54.8% | 61.7% | 67.5% | 64.2% | 6.0% |
+| 3 | **MolScribe** | Swin-B + Graph/SMILES | 86.3% | 60.1% (±2.5) | 75.2% (±2.2) | 61.9% | 58.1% | 60.1% | 42.6% | 68.4% | 3.4% |
+| 4 | **COMO** | ViT + SMILES | 89.7% | 53.7% (±2.6) | 79.8% (±2.0) | **69.3%** | 0.0% | 53.9% | 47.3% | 58.7% | 3.5% |
+| 5 | **MolParser-Mobile-V2** | ViT-Tiny (10M) | 91.6% | 45.0% (±2.5) | 61.1% (±2.4) | 37.2% | 47.3% | 45.2% | 66.0% | 48.5% | 4.5% |
+| 6 | **OCSRGlyph** | Swin + SMILES | 85.3% | 33.9% (±2.3) | 59.0% (±2.3) | 30.5% | 35.8% | 34.0% | 55.5% | 37.5% | 4.3% |
+| 7 | **MolSight-stereo** | Swin + GRPO LoRA | 87.3% | 31.3% (±2.3) | 59.3% (±2.5) | 23.1% | 41.9% | 31.5% | 61.1% | 35.5% | 3.1% |
+| 8 | **MolSight** | Swin + Edges/SMILES | 86.4% | 30.3% (±2.3) | 58.9% (±2.5) | 22.9% | 38.7% | 30.5% | 53.3% | 34.9% | 3.0% |
+| 9 | **MolGrapher (stereo)** | ResNet + GNN + OCR | 90.1% | 18.6% (±2.1) | 57.9% (±2.5) | 8.4% | 16.8% | 18.7% | 34.4% | 21.9% | 2.7% |
+| 10 | **MarkushGlyph** | Qwen3.5-2B + LoRA | 73.0% | 13.7% (±1.8) | 26.4% (±2.2) | 3.5% | 15.6% | 13.9% | 51.2% | 15.8% | 1.8% |
+| 11 | **TinyChemVL** | InternViT-300M + Qwen2.5-3B | 88.0% | 12.5% (±1.6) | 20.5% (±1.9) | 6.4% | 5.4% | 12.5% | 28.8% | 13.6% | 1.9% |
+| ★ | **4-Engine Consensus** | Ensemble (DEC+MN+MS+CO) | **99.4%** | **77.7%** (±2.2) | **88.7%** (±1.6) | **78.0%** | 76.6% | **78.0%** | **77.4%** | **80.2%** | 4.9% |
+| — | **Oracle Union (11 open)** | Upper bound (any open model) | 100.0% | 87.3% (±1.7) | 93.5% (±1.2) | 87.4% | 91.1% | 87.7% | 85.6% | 89.5% | 4.0% |
+
+### 0.3 v3.0 Track-by-Track Breakdown (`Exact % / Connectivity %`)
+
+| Model | T1 Bridged/Cage | T2 Spiro/Poly | T3 Macro/Pep | T4 Stereo-NP | T5 Superatom | T6 Atropisomer | T7 3D Chair | T8 Ylide/Zwit |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **DECIMER 2.7.1** | **50.0 / 79.0** | **75.4 / 86.4** | **71.8 / 82.1** | **79.2** / 90.6 | 61.5 / 67.4 | 79.5 / **89.9** | 57.0 / **69.2** | **79.2 / 86.8** |
+| **MolNexTR** | 46.7 / 62.8 | 61.2 / 74.9 | 56.0 / 71.4 | 69.1 / 79.2 | 65.5 / 67.9 | 79.7 / 79.7 | 57.8 / 61.4 | 70.2 / 76.8 |
+| **MolScribe** | 41.4 / 64.2 | 59.1 / 79.7 | 57.2 / 73.8 | 75.3 / 86.4 | **70.8** / 79.5 | 77.8 / 79.5 | **58.4** / 64.4 | 42.8 / 71.8 |
+| **COMO** | 32.2 / 64.4 | 63.0 / 80.4 | 39.6 / **85.6** | 59.6 / **91.1** | 67.2 / **82.0** | **87.4** / 87.7 | 49.4 / 65.0 | 48.3 / 83.8 |
+| **MolParser-Mobile-V2** | 19.2 / 40.8 | 51.1 / 70.5 | 41.6 / 58.8 | 44.4 / 68.7 | 48.9 / 59.1 | 78.6 / 80.5 | 35.2 / 46.6 | 73.2 / 80.5 |
+| **OCSRGlyph** | 10.8 / 38.7 | 36.0 / 60.2 | 41.2 / 66.0 | 26.8 / 72.9 | 36.0 / 51.0 | 56.2 / 59.7 | 30.6 / 55.2 | 60.8 / 78.5 |
+| **MolSight-stereo** | 9.1 / 26.3 | 32.8 / 63.3 | 28.0 / 62.2 | 20.6 / 73.8 | 41.9 / 69.2 | 58.9 / 64.4 | 26.4 / 48.8 | 68.0 / 77.5 |
+| **MolSight** | 8.1 / 28.1 | 33.8 / 61.4 | 26.8 / 62.7 | 21.6 / 73.6 | 40.8 / 71.1 | 58.9 / 64.9 | 24.2 / 47.4 | 60.2 / 68.2 |
+| **MolGrapher (stereo)** | 9.7 / 43.9 | 24.4 / 67.6 | 6.4 / 49.6 | 8.6 / 71.3 | 24.1 / 56.0 | 69.6 / 81.1 | 1.6 / 39.6 | 38.0 / 65.0 |
+| **MarkushGlyph** | 1.2 / 4.4 | 14.9 / 27.9 | 1.6 / 19.3 | 0.9 / 18.8 | 24.1 / 39.0 | 39.5 / 45.8 | 5.4 / 23.6 | 58.2 / 64.5 |
+| **TinyChemVL** | 1.8 / 4.7 | 19.4 / 28.8 | 3.3 / 10.6 | 4.9 / 13.2 | 20.1 / 28.5 | 28.2 / 29.9 | 9.6 / 17.6 | 32.8 / 55.0 |
+| **4-Engine Consensus** | **63.4 / 86.8** | **82.7 / 92.8** | **77.1 / 88.7** | **85.8 / 95.3** | **80.5 / 85.0** | **91.0 / 95.9** | **67.6 / 75.6** | **78.8 / 88.5** |
+| **Oracle Union (11 open)** | 75.2 / 92.3 | 91.2 / 96.0 | 89.4 / 94.4 | 94.5 / 97.8 | 90.9 / 93.8 | 97.8 / 98.1 | 75.2 / 81.8 | 86.0 / 90.5 |
+
+### 0.4 Paired Semantic Sensitivity Deltas (`v0_orig − target` Exact Match Drop, 95% Bootstrap CI)
+Positive values indicate accuracy loss when switching from the flat expanded drawing (`v0_orig`) to the chemically identical semantic redraw (`v1_semantic`) or degraded scan (`v4_doc_degrade`) on the **exact same compound**:
+
+| Model | Abbrev (`n=226`) | 3D Chair (`n=99`) | Atrop (`n=69`) | Ylide (`n=87`) | Scan/Degrade (`n=1,093`) |
+|---|---:|---:|---:|---:|---:|
+| **DECIMER 2.7.1** | **+46.5** [+38.5, +54.0] | **+46.5** [+35.4, +57.6] | +5.8 [+0.0, +13.0] | +14.9 [+8.1, +23.0] | **+21.6** [+18.9, +24.4] |
+| **MolNexTR** | +18.1 [+10.2, +26.1] | **+55.6** [+45.5, +65.7] | +4.3 [-1.5, +11.6] | +11.5 [+3.5, +19.5] | +11.4 [+8.7, +14.4] |
+| **MolScribe** | **+2.2** [-4.0, +8.4] | **+49.5** [+39.4, +59.6] | **+27.5** [+17.4, +37.7] | +1.1 [+0.0, +3.5] | +7.1 [+4.9, +9.5] |
+| **COMO** | **+2.2** [-2.6, +7.1] | **+47.5** [+36.4, +59.6] | +1.5 [-2.9, +5.8] | +12.6 [+5.8, +19.5] | +7.8 [+5.6, +10.0] |
+| **MolParser-Mobile-V2** | +20.8 [+13.7, +28.3] | +33.3 [+21.2, +45.5] | +5.8 [+1.5, +11.6] | +13.8 [+6.9, +20.7] | +9.1 [+6.6, +11.6] |
+| **OCSRGlyph** | +23.4 [+15.9, +31.0] | +31.3 [+22.2, +41.4] | +4.3 [-4.3, +13.0] | +10.3 [+3.5, +18.4] | +8.4 [+5.9, +10.9] |
+| **MolSight-stereo** | +9.3 [+3.1, +15.9] | +21.2 [+12.1, +30.3] | +7.2 [-1.5, +17.4] | +12.6 [+5.8, +19.5] | +5.9 [+3.2, +8.7] |
+| **MolSight** | +10.2 [+4.0, +16.4] | +21.2 [+12.1, +31.3] | +5.8 [-4.3, +15.9] | +12.6 [+5.8, +19.5] | +5.2 [+2.6, +8.0] |
+| **MolGrapher (stereo)** | +11.1 [+6.6, +15.9] | +3.0* (chair 0.0%) | +1.5 [-2.9, +7.2] | +5.8 [+0.0, +12.6] | +4.2 [+2.8, +5.8] |
+| **MarkushGlyph** | +8.0 [+3.5, +12.8] | +6.1 [+2.0, +11.1] | +4.3 [-4.3, +13.0] | +12.6 [+5.8, +19.5] | +2.8 [+1.2, +4.4] |
+| **TinyChemVL** | +4.4 [-0.4, +9.7] | +5.1 [-1.0, +11.1] | +7.2 [+0.0, +14.5] | +12.6 [+3.5, +21.8] | +3.4 [+1.6, +5.1] |
+| **4-Engine Consensus** | **+8.4** [+1.8, +14.6] | **+43.4** [+32.3, +54.5] | +4.3 [-1.5, +10.1] | +12.6 [+5.8, +19.5] | +10.2 [+8.1, +12.5] |
+
+### 0.5 Key v3.0 Empirical Findings
+1. **Hierarchical 4-Engine Consensus Delivers a +9.6 pp Leap Over the Best Single Model**: Combining `DECIMER + MolNexTR + MolScribe + COMO` reaches **77.7% (±2.2%) Exact** and **88.7% (±1.6%) Connectivity** (vs. **68.1%** for `DECIMER 2.7.1`) while halving Pose SD (`10.5% → 4.9%`). The gain comes directly from architectural complementarity: `MolScribe`/`COMO` rescue `DECIMER`'s superatom blindness (`abbreviated` rises from **26.5% → 73.9%**), while `DECIMER`/`MolScribe`/`MolNexTR` rescue `COMO`'s **0.0% E/Z** blindness.
+2. **3D Chair Conformers Are an Unsolved Ecosystem-Wide Failure Mode**: Every major OCSR model collapses by **+46.5 to +55.6 pp** on the 99 paired 3D chair conformers; even the 4-Engine Consensus drops **+43.4 pp** (42.4% absolute, 38.4% when degraded), and `MolGrapher` drops to **0.0% Exact / 1.0% Connectivity**.
+3. **Sharp Architectural Split on Protecting-Group Superatoms**: `MolScribe` (+2.2 pp, CI includes 0) and `COMO` (+2.2 pp) are virtually invariant to ChemDraw protecting-group abbreviations (`Boc`, `Cbz`, `Fmoc`, `TBS`, `OAc`, etc.), whereas `DECIMER 2.7.1` drops **+46.5 pp** and `OCSRGlyph` drops **+23.4 pp**.
+4. **Realistic Document Degradation Exposes Scan Fragility**: Adding dual-column PDF downsampling, optical blur, JPEG artifacts, and bold compound labels (`v4_doc_degrade`) costs `DECIMER 2.7.1` **+21.6 pp** (75.2% → 53.6%), nearly 3× the drop of `MolScribe` (+7.1 pp) and `COMO` (+7.8 pp).
+5. **General VLMs Trail 10M Specialized Models by >30 pp**: `MarkushGlyph` (13.7%) and `TinyChemVL` (12.5%) nearly collapse on bridged cages (1.2–1.8%) and stereo-dense natural products (0.9–4.9%), whereas the 10M-parameter `MolParser-Mobile-V2` achieves **45.0%** (73.2% on `T8_ylide_zwitterion`).
+
+---
+
+## 1. Benchmark Design & v2.0 Longitudinal Reference
 
 ### 1.1 Targeted Structural Failure Modes
 The benchmark deliberately over-samples five classes of 2D chemical depictions where visual perception and topological reconstruction are genuinely ambiguous:
@@ -183,7 +258,12 @@ All models were evaluated deterministically (greedy decoding, beam size 1) using
 │   ├── ground_truth.csv            # Isomeric SMILES, InChI, and structural descriptors for samples/
 │   └── <image_id>.png              # Individual sample images (not part of the held-out evaluation set)
 └── tools/
-    ├── eval_ocsr.py                # Primary v2.0 scoring harness (Exact, Chiral, E/Z, Tautomer, Connectivity, Parts)
+    ├── eval_ocsr.py                # Primary v3.0/v2.0 scoring harness (Exact, Chiral, E/Z, Resonance, Charge, Tautomer, Paired Deltas)
+    ├── abbreviate.py               # Protecting-group superatom expansion & CXSMILES utilities
+    ├── atrop_conformer.py          # 3D chair conformer & atropisomer CXSMILES evaluation utilities
+    ├── charge_depict.py            # Dipolar/ylide resonance normalization utilities
+    ├── predict_consensus.py        # Official 3-stage hierarchical E/Z-aware 4-engine consensus baseline
+    ├── v3_collect_leaderboard.py   # v3.0 multi-model leaderboard & compound-bootstrap CI aggregator
     ├── eval_extra.py               # Extended error taxonomy, Chirality-Kept (No-E/Z), and ECFP4 Tanimoto evaluator
     ├── stats_ci.py                 # Compound-level paired bootstrap 95% CIs and Holm-adjusted significance tests
     ├── compare_models.py           # Side-by-side multi-model comparison and agreement analyzer

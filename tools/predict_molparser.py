@@ -2,12 +2,9 @@
 """
 Run MolParser-Mobile-V2 over a benchmark manifest.
 
-    python tools/predict_molparser.py --manifest path/to/manifest.jsonl \
-        --model path/to/MolParser-Mobile-V2
+    python tools/predict_molparser.py --manifest benchmark/random_seed42/manifest.jsonl
 
-The checkpoint is the 10.00M-parameter UniParser/MolParser-Mobile-V2 release
-(https://huggingface.co/UniParser/MolParser-Mobile-V2). Point ``--model`` or
-``$MOLPARSER_MODEL`` at a local copy of that repository.
+The checkpoint is the 10.00M-parameter UniParser/MolParser-Mobile-V2 release.
 Inference follows the model card: FP16, greedy decoding, max length 384.
 The scored SMILES is the trunk before an E-SMILES ``<sep>`` or ``|`` suffix.
 Raw decoder text is kept in the ``raw`` field.
@@ -24,7 +21,9 @@ import os
 import sys
 import time
 
-DEFAULT_MODEL = os.environ.get("MOLPARSER_MODEL", "")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_MODEL = os.environ.get("MOLPARSER_MODEL", r"D:\AI_Tools\models\MolParser-Mobile-V2")
+DEFAULT_MANIFEST = os.path.join(ROOT, "benchmark", "random_seed42", "manifest.jsonl")
 
 
 def load_manifest(path, args):
@@ -71,13 +70,14 @@ def trunk(text):
 
 
 def patch_init_context(model_cls):
-    """transformers 4.57 initialises on the meta device; timm ViT cannot.
+    """Bridge transformers 4.x and 5.x get_init_context signatures.
 
-    The checkpoint's own override targets the transformers 5.x signature.
-    When the installed library still uses the 4.x signature, allocate real
-    tensors and skip random init instead.
+    timm ViT cannot initialise on the meta device, so the checkpoint overrides
+    get_init_context to strip torch.device('meta').  Both transformers 4.57
+    (2 args) and newer 5.x (5 args including config) differ from the
+    checkpoint's 4-arg override.
     """
-    from transformers.modeling_utils import no_init_weights
+    import torch
     from transformers.models.vision_encoder_decoder import (
         modeling_vision_encoder_decoder as ved,
     )
@@ -85,6 +85,19 @@ def patch_init_context(model_cls):
     parent = ved.VisionEncoderDecoderModel.get_init_context
     names = list(inspect.signature(parent).parameters)
     if "dtype" in names:
+        @classmethod
+        def get_init_context(cls, *args, **kwargs):
+            contexts = super(model_cls, cls).get_init_context(*args, **kwargs)
+            is_quantized = kwargs.get("is_quantized", args[1] if len(args) > 1 else False)
+            if is_quantized:
+                return contexts
+            return [ctx for ctx in contexts if not (isinstance(ctx, torch.device) and ctx.type == "meta")]
+
+        model_cls.get_init_context = get_init_context
+        return
+    try:
+        from transformers.modeling_utils import no_init_weights
+    except ImportError:
         return
 
     @classmethod
@@ -138,11 +151,10 @@ def predict_batch(processor, tokenizer, model, paths, device, dtype, max_length)
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--manifest", required=True)
-    ap.add_argument("--out", default="predictions/molparser_mobile_v2.jsonl")
+    ap.add_argument("--manifest", default=DEFAULT_MANIFEST)
+    ap.add_argument("--out", default=os.path.join(ROOT, "predictions", "molparser_mobile_v2.jsonl"))
     ap.add_argument("--model", default=DEFAULT_MODEL)
-    ap.add_argument("--images-root", default="",
-                    help="root the manifest's image_path is relative to")
+    ap.add_argument("--images-root", default=os.path.join(ROOT, "benchmark"))
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--max-length", type=int, default=384)
     ap.add_argument("--limit", type=int, default=0)
@@ -152,10 +164,6 @@ def main():
     ap.add_argument("--ids", default="")
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
-    if not args.model:
-        ap.error("pass --model or set MOLPARSER_MODEL to a local MolParser-Mobile-V2 checkout")
-    if not args.images_root:
-        args.images_root = os.path.dirname(os.path.dirname(os.path.abspath(args.manifest)))
 
     rows = load_manifest(args.manifest, args)
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
