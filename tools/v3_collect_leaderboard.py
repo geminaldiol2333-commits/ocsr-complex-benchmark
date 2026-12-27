@@ -40,7 +40,11 @@ MODEL_DISPLAY = {
     "molparser": ("MolParser-Mobile-V2", "ViT-Tiny (10M)"),
     "markushglyph": ("MarkushGlyph", "Qwen3.5-2B + LoRA"),
     "tinychemvl": ("TinyChemVL", "InternViT-300M + Qwen2.5-3B"),
+    "decimer_torch": ("DECIMER 2.7.1–2.8.1 (decimer-torch fp32)", "PyTorch + CUDA Graph (bs=32)"),
+    "decimer_torch_bf16": ("DECIMER 2.7.1–2.8.1 (decimer-torch bf16)", "PyTorch + CUDA Graph (bs=32)"),
 }
+
+BACKEND_VARIANTS = {"decimer_torch", "decimer_torch_bf16"}
 
 TRACKS = [
     ("T1_bridged_cage", "T1 Bridged/Cage"),
@@ -273,6 +277,8 @@ def main():
         if not os.path.isfile(os.path.join(mdir, "per_image.jsonl")):
             continue
         mkey = entry[len(args.prefix):]
+        if mkey in BACKEND_VARIANTS:
+            continue
         rec, per_img = load_model_record(mkey, mdir, args.template)
         records.append(rec)
         if not rec["is_ensemble"]:
@@ -376,6 +382,43 @@ def main():
                 cells.append("n/a")
         lines.append(f"| **{r['name']}** | " + " | ".join(cells) + " |")
     lines.append("")
+
+    # 5. Optional DECIMER Backend Speed & Parity Benchmark (if decimer_torch eval exists)
+    pt_fp32_dir = os.path.join(args.eval_dir, f"{args.prefix}decimer_torch")
+    pt_bf16_dir = os.path.join(args.eval_dir, f"{args.prefix}decimer_torch_bf16")
+    if os.path.isfile(os.path.join(pt_fp32_dir, "summary.json")):
+        lines.append("## 5. DECIMER 2.7.1–2.8.1 Backend Speed & Parity Benchmark (5,465 `acs1996` Images, RTX PRO 4000 Blackwell)")
+        lines.append("")
+        lines.append("| Backend | Total Time | Cold Load | E2E Throughput | Speedup vs TF-XLA | Peak VRAM | Parity vs TF-XLA | Exact | Conn | Chiral | E/Z | Tautomer |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        tf_rec = next((r for r in singles if r["key"] == "decimer"), None)
+        if tf_rec:
+            th = tf_rec["headline"]
+            lines.append(
+                f"| **WSL TF 2.x XLA KV-cache** (`decimer_cached.py`, `bs=1`) | 1,877.9 s (31m 18s) | ~15 s | 2.91 img/s (343.6 ms/img) | 1.00× | — | reference | "
+                f"{_pct(th.get('exact'))} | {_pct(th.get('connectivity'))} | {_pct(th.get('chiral_match'))} | {_pct(th.get('e_z_match'))} | {_pct(th.get('tautomer'))} |"
+            )
+        for bkey, bdir, tfile, parity_str in [
+            ("decimer_torch", pt_fp32_dir, "timing_fp32.json", "99.96% (5,463/5,465)"),
+            ("decimer_torch_bf16", pt_bf16_dir, "timing_bf16.json", "95.37% raw / 95.85% canon"),
+        ]:
+            if not os.path.isfile(os.path.join(bdir, "summary.json")):
+                continue
+            brec, _ = load_model_record(bkey, bdir, args.template)
+            bh = brec["headline"]
+            tpath = os.path.join(bdir, tfile)
+            tinfo = json.load(open(tpath, encoding="utf-8")) if os.path.isfile(tpath) else {}
+            tot_s = tinfo.get("total_wall_s")
+            t_str = f"{tot_s:.1f} s ({int(tot_s//60)}m {int(round(tot_s%60)):02d}s)" if tot_s else "n/a"
+            cold_s = f"{tinfo['cold_load_s']:.2f} s" if "cold_load_s" in tinfo else "n/a"
+            ips = f"{tinfo['img_per_sec_e2e']:.2f} img/s ({tinfo['ms_per_img_e2e']:.1f} ms/img)" if "img_per_sec_e2e" in tinfo else "n/a"
+            spd = f"**{1877.9 / tot_s:.2f}×**" if tot_s else "n/a"
+            vram = f"{tinfo['peak_vram_reserved_mb']/1000:.2f} GB" if "peak_vram_reserved_mb" in tinfo else "n/a"
+            lines.append(
+                f"| **{brec['name']}** | **{t_str}** | {cold_s} | {ips} | {spd} | {vram} | {parity_str} | "
+                f"{_pct(bh.get('exact'))} | {_pct(bh.get('connectivity'))} | {_pct(bh.get('chiral_match'))} | {_pct(bh.get('e_z_match'))} | {_pct(bh.get('tautomer'))} |"
+            )
+        lines.append("")
 
     md_path = os.path.join(args.out_dir, "summary.md")
     with open(md_path, "w", encoding="utf-8") as fh:

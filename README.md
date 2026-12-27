@@ -269,7 +269,8 @@ All models were evaluated deterministically (greedy decoding, beam size 1) using
     ├── compare_models.py           # Side-by-side multi-model comparison and agreement analyzer
     ├── make_random_split.py        # Stratified, seeded evaluation slice generator (v1.1 protocol)
     ├── predict_decimer.py          # Resumable inference driver for DECIMER 2.7.1 (official SavedModel)
-    ├── decimer_cached.py           # Same checkpoint, static KV-cache step, optional XLA
+    ├── decimer_cached.py           # Same checkpoint, static KV-cache step, optional XLA (TensorFlow)
+    ├── predict_decimer_torch.py    # Pure PyTorch + CUDA Graph driver via decimer-torch (DECIMER 2.7.1–2.8.1, zero TF)
     ├── predict_molscribe.py        # Resumable inference driver for MolScribe
     ├── predict_molnextr.py         # Resumable inference driver for MolNexTR
     ├── predict_como.py             # Resumable inference driver for COMO
@@ -330,3 +331,28 @@ python tools/decimer_cached.py \
 ```
 
 DECIMER itself is MIT (Kohulan Rajan, Christoph Steinbeck, Achim Zielesny, and contributors). The package and the weights stay upstream; this file only rebuilds the decode step.
+
+### Pure PyTorch + CUDA Graph (`decimer-torch`, DECIMER 2.7.1–2.8.1, zero TensorFlow)
+
+For native Windows/Linux GPU deployment without TensorFlow or WSL, [`decimer-torch`](https://github.com/geminaldiol2333-commits/decimer-torch) re-implements the exact DECIMER 2.7.1–2.8.1 EfficientNetV2-M encoder and 6-layer KV-cached Transformer decoder in pure PyTorch with `torch.cuda.CUDAGraph` decoding and zero-TF `safetensors` weight conversion. `tools/predict_decimer_torch.py` overlaps multi-threaded CPU image preprocessing with batched CUDA Graph decoding (`batch_size=32`).
+
+Full-benchmark timing and parity comparison across all **5,465** `OCSR-complex v3.0` (`acs1996`) images on **NVIDIA RTX PRO 4000 Blackwell (24 GB)**:
+
+| DECIMER 2.7.1–2.8.1 Backend | Total Wall Time (5,465 imgs) | Cold Load | E2E Throughput | Speedup vs TF-XLA | Peak VRAM | Parity vs TF-XLA | v3.0 Exact / Conn / Chiral / E/Z / Taut |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Official TF SavedModel (no KV-cache, ~40 ms/tok est.) | ~5.5–6.5 h | ~15 s | ~0.25 img/s | ~0.09× | — | reference | 68.1% / 81.1% / 64.9% / 76.8% / 70.9% |
+| WSL TF 2.x + XLA Static KV-cache (`decimer_cached.py`, `bs=1`) | 1,877.9 s (31m 18s) | ~15 s | 2.91 img/s (343.6 ms/img) | 1.00× | — | reference | 68.1% / 81.1% / 64.9% / 76.8% / 70.9% |
+| **`decimer-torch` CUDA Graph `fp32`** (`allow_tf32=False`, `bs=32`) | **210.4 s (3m 30s)** | **0.89 s** | **25.97 img/s (38.5 ms/img)** | **8.93×** | **3.72 GB** | **99.96%** (5,463/5,465) | **68.1% / 81.1% / 64.9% / 76.8% / 70.9%** |
+| **`decimer-torch` CUDA Graph `bf16`** (`bs=32`) | **167.2 s (2m 47s)** | **0.65 s** | **32.70 img/s (30.6 ms/img)** | **11.24×** | **1.59 GB** | 95.37% raw / 95.85% canon | **68.2% / 81.2% / 65.5% / 75.8% / 71.0%** |
+
+In `fp32` (`allow_tf32=False`), `decimer-torch` finishes the entire 5,465-image v3.0 evaluation in **3m 30s** (**8.93× faster** than XLA-compiled TensorFlow GPU and **~100× faster** than uncached TF SavedModel) using only **3.72 GB VRAM**, matching WSL TF-XLA raw SMILES strings on **5,463 / 5,465 (99.96%)** images with **0.000** difference across every v3.0 summary metric. In `bf16`, runtime drops further to **2m 47s** (**11.24× speedup**, **1.59 GB VRAM**) while preserving headline Exact (**68.2%**) and Connectivity (**81.2%**) accuracy.
+
+```bash
+python tools/predict_decimer_torch.py \
+    --manifest path/to/manifest_all.jsonl \
+    --images-root path/to/benchmark_v3 \
+    --template acs1996 \
+    --batch-size 32 \
+    --dtype fp32 \
+    --out predictions/v3_acs1996/decimer_torch.jsonl
+```

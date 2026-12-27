@@ -270,7 +270,8 @@
     ├── compare_models.py           # 多模型对照
     ├── make_random_split.py        # v1.1 的分层抽样切片
     ├── predict_decimer.py          # DECIMER 2.7.1（官方 SavedModel）
-    ├── decimer_cached.py           # 同一权重，静态 KV cache，可选 XLA
+    ├── decimer_cached.py           # 同一权重，静态 KV cache，可选 XLA（TensorFlow）
+    ├── predict_decimer_torch.py    # 纯 PyTorch + CUDA Graph 推理驱动（decimer-torch，DECIMER 2.7.1–2.8.1，零 TF）
     ├── predict_molscribe.py        # MolScribe
     ├── predict_molnextr.py         # MolNexTR
     ├── predict_como.py             # COMO
@@ -331,3 +332,28 @@ python tools/decimer_cached.py \
 ```
 
 DECIMER 本身是 MIT（Kohulan Rajan、Christoph Steinbeck、Achim Zielesny 及贡献者）。包和权重留在上游，这个文件只重建解码这一步。
+
+### 纯 PyTorch + CUDA Graph 版（`decimer-torch`，DECIMER 2.7.1–2.8.1，零 TensorFlow）
+
+如需在原生 Windows / Linux GPU 上脱离 TensorFlow 与 WSL 运行，[`decimer-torch`](https://github.com/geminaldiol2333-commits/decimer-torch) 用纯 PyTorch 重建了与官方完全数值等价的 DECIMER 2.7.1–2.8.1 EfficientNetV2-M 编码器与 6 层 KV-cache 解码器，支持 `torch.cuda.CUDAGraph` 捕获与零 TF 权重转换（`safetensors`）。`tools/predict_decimer_torch.py` 结合多线程 CPU 预处理预取与批量 CUDA Graph 解码（`batch_size=32`）。
+
+在 **NVIDIA RTX PRO 4000 Blackwell (24 GB)** 上跑完 `OCSR-complex v3.0`（`acs1996`）全部 **5,465** 张图像的全量用时与一致性实测：
+
+| DECIMER 2.7.1–2.8.1 后端 | 5,465 张总用时 | 冷启动 | 端到端吞吐 | 相对 TF-XLA 加速 | 峰值显存 | 与 TF-XLA 一致率 | v3.0 精确 / 连接性 / 手性 / E/Z / 互变异构 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| 官方 TF SavedModel（无 KV-cache，~40 ms/tok 估算） | ~5.5–6.5 h | ~15 s | ~0.25 img/s | ~0.09× | — | 参考基线 | 68.1% / 81.1% / 64.9% / 76.8% / 70.9% |
+| WSL TF 2.x XLA 静态 KV-cache（`decimer_cached.py`, `bs=1`） | 1,877.9 s (31m 18s) | ~15 s | 2.91 img/s (343.6 ms/img) | 1.00× | — | 参考基线 | 68.1% / 81.1% / 64.9% / 76.8% / 70.9% |
+| **`decimer-torch` CUDA Graph `fp32`** (`allow_tf32=False`, `bs=32`) | **210.4 s (3m 30s)** | **0.89 s** | **25.97 img/s (38.5 ms/img)** | **8.93×** | **3.72 GB** | **99.96%** (5,463/5,465) | **68.1% / 81.1% / 64.9% / 76.8% / 70.9%** |
+| **`decimer-torch` CUDA Graph `bf16`** (`bs=32`) | **167.2 s (2m 47s)** | **0.65 s** | **32.70 img/s (30.6 ms/img)** | **11.24×** | **1.59 GB** | 95.37% 原始 / 95.85% 正则 | **68.2% / 81.2% / 65.5% / 75.8% / 71.0%** |
+
+在精确对齐模式（`fp32` + `allow_tf32=False`）下，`decimer-torch` 仅用 **3 分 30 秒**即跑完 5,465 张全量测试集（较 XLA 编译版 TensorFlow 再快 **8.93×**，较官方无缓存 SavedModel 快 **~100×**），峰值显存仅 **3.72 GB**，与 TF-XLA 原始 SMILES 逐字一致率达 **99.96%（5,463/5,465）**，所有 v3.0 指标保留三位小数差值为 **0.000**。切换 `bf16` 后总用时进一步压缩至 **2 分 47 秒**（**11.24× 提速**，显存仅 **1.59 GB**），且总精确率（**68.2%**）与连接性（**81.2%**）保持持平微升。
+
+```bash
+python tools/predict_decimer_torch.py \
+    --manifest path/to/manifest_all.jsonl \
+    --images-root path/to/benchmark_v3 \
+    --template acs1996 \
+    --batch-size 32 \
+    --dtype fp32 \
+    --out predictions/v3_acs1996/decimer_torch.jsonl
+```
